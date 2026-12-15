@@ -11,6 +11,13 @@
 8. Wait two samples while transferring network data. Expected: speed is calculated from counter deltas; since-boot totals remain separate. Unsupported counters show Unavailable.
 9. Confirm current process PSS is labelled as OS Guardian's own process, not as other apps' memory.
 
+## Battery diagnostics
+
+10. On Android 14 or later, check Charge cycles. Expected: the integer appears only if the vendor broadcasts `EXTRA_CYCLE_COUNT`; otherwise the app says Not provided by firmware.
+11. Check Battery condition. Expected: a qualitative Android status, not a percentage.
+12. Check Battery health (SOH). Expected: Not exposed to this app unless a supported public value is supplied; the current charge percentage must never be reused as health.
+13. While unplugged and discharging, check Estimated time remaining. Expected: a fuel-gauge estimate only when both remaining charge and average current are available. While charging, Android may provide time to full. Unsupported data must result in an unavailable message.
+
 ## Desktop companion
 10. Start `guardian_agent.py` on a trusted private LAN using a token at least 16 characters long.
 11. Connect from the phone using the computer's private IPv4 address, port 8765, and the same token.
