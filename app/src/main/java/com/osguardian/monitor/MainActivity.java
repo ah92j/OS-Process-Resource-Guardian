@@ -149,6 +149,13 @@ public class MainActivity extends Activity {
     }
 
     private void showPhone() {
+        oldAppCpuMs = -1;
+        oldAppWallMs = -1;
+        oldCpuTotal = -1;
+        oldCpuIdle = -1;
+        oldRx = -1;
+        oldTx = -1;
+        oldNetworkWallMs = -1;
         phoneStatus = text("Reading live metrics from this Android device", 11, MUTED, false);
         LinearLayout hero = card();
         hero.addView(label("LIVE DEVICE OVERVIEW", ACCENT));
@@ -159,7 +166,7 @@ public class MainActivity extends Activity {
         section("Resource usage", "Updated automatically");
         LinearLayout row1 = row();
         cpuText = metric(row1, "APP CPU", "Sampling…", "OS Guardian process");
-        ramText = metric(row1, "MEMORY", "--", "Android-visible RAM");
+        ramText = metric(row1, "RAM EST.", "--", "Android-visible RAM");
         cpuBar = barFor(row1, 0);
         ramBar = barFor(row1, 1);
         content.addView(row1);
@@ -351,8 +358,7 @@ public class MainActivity extends Activity {
         cpuText.setText(Double.isNaN(appCpu) ? "Sampling…" :
             appCpu < 0 ? "Unavailable" : String.format(Locale.US, "%.2f%%", appCpu));
         cpuBar.setProgress(appCpu >= 0 ? (int) Math.round(appCpu) : 0);
-        if (cpuHint != null) cpuHint.setText(Math.max(1, Runtime.getRuntime().availableProcessors())
-            + " cores • OS Guardian only");
+        if (cpuHint != null) cpuHint.setText("OS Guardian only • share of total CPU capacity");
 
         // A system-wide percentage is shown only if the device exposes /proc/stat.
         double systemCpu = sampleSystemCpuPercent();
@@ -371,7 +377,7 @@ public class MainActivity extends Activity {
                 double percent = total > 0 ? used * 100.0 / total : 0;
                 ramText.setText(total > 0 ? formatBytes(used) + " / " + formatBytes(total) : "Unavailable");
                 ramBar.setProgress((int) Math.round(percent));
-                if (ramHint != null) ramHint.setText(formatBytes(available) + " available • OS-visible RAM");
+                if (ramHint != null) ramHint.setText(formatBytes(available) + " available • used is estimated");
             } catch (Exception e) {
                 ramText.setText("Unavailable");
                 ramBar.setProgress(0);
@@ -568,7 +574,7 @@ public class MainActivity extends Activity {
         TextView hintView = text(hint, 9, MUTED, false);
         tile.addView(hintView);
         if ("APP CPU".equals(title)) cpuHint = hintView;
-        if ("MEMORY".equals(title)) ramHint = hintView;
+        if ("RAM EST.".equals(title)) ramHint = hintView;
         if ("STORAGE".equals(title)) storageHint = hintView;
         if ("BATTERY".equals(title)) batteryHint = hintView;
         ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
