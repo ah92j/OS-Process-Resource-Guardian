@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Color;
 import android.os.Build;
+import android.os.BatteryManager;
 import android.os.Bundle;
 import android.os.Debug;
 import android.os.Environment;
@@ -56,6 +57,8 @@ public class MainActivity extends Activity {
     private long oldRx = -1, oldTx = -1, oldNetworkWallMs = -1;
     private TextView cpuHint, ramHint, storageHint, batteryHint;
     private TextView systemCpuText, cpuCoreText, networkRateText;
+    private TextView cycleCountText, batteryConditionText, batteryHealthText;
+    private TextView batteryEtaText, batteryChargeText, batteryCurrentText;
     private boolean pcRequestInFlight = false;
     private String remoteHost = "", remoteToken = "";
     private int remotePort = 8765;
@@ -166,7 +169,7 @@ public class MainActivity extends Activity {
         section("Resource usage", "Updated automatically");
         LinearLayout row1 = row();
         cpuText = metric(row1, "APP CPU", "Sampling…", "OS Guardian process");
-        ramText = metric(row1, "RAM EST.", "--", "Android-visible RAM");
+        ramText = metric(row1, "RAM AVAILABLE", "--", "Kernel-visible memory");
         cpuBar = barFor(row1, 0);
         ramBar = barFor(row1, 1);
         content.addView(row1);
@@ -186,6 +189,20 @@ public class MainActivity extends Activity {
         netText = detailLine(detail, "Traffic since boot", "--");
         uptimeText = detailLine(detail, "System uptime", "--");
         content.addView(detail);
+
+        LinearLayout batteryDetails = card();
+        batteryDetails.addView(label("BATTERY DIAGNOSTICS", ACCENT));
+        cycleCountText = detailLine(batteryDetails, "Full charge cycles", "Checking…");
+        batteryConditionText = detailLine(batteryDetails, "Battery condition", "Checking…");
+        batteryHealthText = detailLine(batteryDetails, "Battery health (SOH)", "Not exposed by Android");
+        batteryEtaText = detailLine(batteryDetails, "Estimated time remaining", "Checking…");
+        batteryChargeText = detailLine(batteryDetails, "Remaining charge", "Checking…");
+        batteryCurrentText = detailLine(batteryDetails, "Average battery current", "Checking…");
+        batteryDetails.addView(text(
+            "Cycle count and electrical readings are shown only when the phone firmware provides them. Battery health percentage is not published to ordinary apps by this Android build. Runtime is an estimate, not a guarantee.",
+            10, MUTED, false
+        ));
+        content.addView(batteryDetails);
 
         LinearLayout process = card();
         process.addView(label("CURRENT APP PROCESS", BLUE));
@@ -374,10 +391,10 @@ public class MainActivity extends Activity {
                 long total = Math.max(0, mi.totalMem);
                 long available = Math.max(0, Math.min(total, mi.availMem));
                 long used = Math.max(0, total - available);
-                double percent = total > 0 ? used * 100.0 / total : 0;
-                ramText.setText(total > 0 ? formatBytes(used) + " / " + formatBytes(total) : "Unavailable");
-                ramBar.setProgress((int) Math.round(percent));
-                if (ramHint != null) ramHint.setText(formatBytes(available) + " available • used is estimated");
+                double usedPercent = total > 0 ? used * 100.0 / total : 0;
+                ramText.setText(total > 0 ? formatBytes(available) + " available" : "Unavailable");
+                ramBar.setProgress((int) Math.round(usedPercent));
+                if (ramHint != null) ramHint.setText("of " + formatBytes(total) + " • Android-visible RAM");
             } catch (Exception e) {
                 ramText.setText("Unavailable");
                 ramBar.setProgress(0);
@@ -394,7 +411,7 @@ public class MainActivity extends Activity {
             if (total <= 0) throw new IllegalStateException("No storage capacity reported");
             available = Math.max(0, Math.min(total, available));
             long used = total - available;
-            storageText.setText(formatBytes(available) + " free");
+            storageText.setText(formatBytes(available) + " available");
             storageBar.setProgress((int) Math.round(used * 100.0 / total));
             if (storageHint != null) storageHint.setText("of " + formatBytes(total) + " • shared storage");
         } catch (Exception e) {
@@ -418,11 +435,13 @@ public class MainActivity extends Activity {
             else if (status == android.os.BatteryManager.BATTERY_STATUS_DISCHARGING) batteryState = "Discharging";
             if (batteryHint != null) batteryHint.setText(batteryState);
             tempText.setText(temp >= 0 ? String.format(Locale.US, "%.1f °C", temp / 10.0) : "Not reported");
+            refreshBatteryDiagnostics(battery, status);
         } catch (Exception e) {
             batteryText.setText("Unavailable");
             batteryBar.setProgress(0);
             tempText.setText("Not reported");
             if (batteryHint != null) batteryHint.setText("Battery information unavailable");
+            showBatteryDiagnosticsUnavailable();
         }
 
         long rx = TrafficStats.getTotalRxBytes();
@@ -460,6 +479,96 @@ public class MainActivity extends Activity {
         }
         phoneStatus.setText("Android " + Build.VERSION.RELEASE + " • " + Build.MANUFACTURER
             + " " + Build.MODEL + " • refresh every 2.5 s");
+    }
+
+    private void refreshBatteryDiagnostics(Intent batteryIntent, int status) {
+        if (batteryIntent == null) {
+            showBatteryDiagnosticsUnavailable();
+            return;
+        }
+
+        // Android 14+ defines this broadcast extra, but OEM firmware may omit it.
+        int cycles = -1;
+        if (Build.VERSION.SDK_INT >= 34) {
+            cycles = batteryIntent.getIntExtra(BatteryManager.EXTRA_CYCLE_COUNT, -1);
+        }
+        cycleCountText.setText(cycles >= 0 ? cycles + " cycles" : "Not provided by firmware");
+
+        int health = batteryIntent.getIntExtra(BatteryManager.EXTRA_HEALTH, -1);
+        batteryConditionText.setText(batteryHealthLabel(health));
+
+        // EXTRA_HEALTH is a condition enum, not a battery-life percentage.
+        // A measured SOH percentage is not part of the ordinary public API here.
+        batteryHealthText.setText("Not exposed to this app");
+
+        BatteryManager manager = (BatteryManager) getSystemService(Context.BATTERY_SERVICE);
+        if (manager == null) {
+            batteryEtaText.setText("Unavailable");
+            batteryChargeText.setText("Unavailable");
+            batteryCurrentText.setText("Unavailable");
+            return;
+        }
+
+        long chargeCounter = manager.getLongProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
+        int averageCurrent = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE);
+
+        batteryChargeText.setText(chargeCounter > 0
+            ? String.format(Locale.US, "%.0f mAh", chargeCounter / 1000.0)
+            : "Not provided by fuel gauge");
+
+        if (averageCurrent == Integer.MIN_VALUE) {
+            batteryCurrentText.setText("Not provided by fuel gauge");
+        } else {
+            batteryCurrentText.setText(String.format(Locale.US, "%+.0f mA",
+                averageCurrent / 1000.0));
+        }
+
+        if (status == BatteryManager.BATTERY_STATUS_CHARGING) {
+            long millisToFull;
+            try {
+                millisToFull = manager.computeChargeTimeRemaining();
+            } catch (Exception e) {
+                millisToFull = -1;
+            }
+            batteryEtaText.setText(millisToFull > 0
+                ? formatDuration(millisToFull / 1000) + " to full (estimate)"
+                : "Charging • estimate unavailable");
+        } else if (status == BatteryManager.BATTERY_STATUS_FULL) {
+            batteryEtaText.setText("Fully charged");
+        } else if (status == BatteryManager.BATTERY_STATUS_DISCHARGING
+                && chargeCounter > 0 && averageCurrent < -1000) {
+            // uAh / uA = hours. The fuel gauge's average-current window varies by device.
+            double hours = chargeCounter / (double) (-averageCurrent);
+            if (Double.isFinite(hours) && hours > 0 && hours < 24.0 * 30.0) {
+                batteryEtaText.setText(formatDuration((long) (hours * 3600.0))
+                    + " to empty (estimate)");
+            } else {
+                batteryEtaText.setText("Estimate unavailable");
+            }
+        } else {
+            batteryEtaText.setText("Insufficient fuel-gauge data");
+        }
+    }
+
+    private String batteryHealthLabel(int health) {
+        switch (health) {
+            case BatteryManager.BATTERY_HEALTH_GOOD: return "Good (system status)";
+            case BatteryManager.BATTERY_HEALTH_OVERHEAT: return "Overheat";
+            case BatteryManager.BATTERY_HEALTH_DEAD: return "Dead";
+            case BatteryManager.BATTERY_HEALTH_OVER_VOLTAGE: return "Over voltage";
+            case BatteryManager.BATTERY_HEALTH_UNSPECIFIED_FAILURE: return "Unspecified failure";
+            case BatteryManager.BATTERY_HEALTH_COLD: return "Cold";
+            default: return "Unknown / not reported";
+        }
+    }
+
+    private void showBatteryDiagnosticsUnavailable() {
+        if (cycleCountText != null) cycleCountText.setText("Not provided by firmware");
+        if (batteryConditionText != null) batteryConditionText.setText("Unknown");
+        if (batteryHealthText != null) batteryHealthText.setText("Not exposed to this app");
+        if (batteryEtaText != null) batteryEtaText.setText("Unavailable");
+        if (batteryChargeText != null) batteryChargeText.setText("Unavailable");
+        if (batteryCurrentText != null) batteryCurrentText.setText("Unavailable");
     }
 
     private double sampleAppCpuPercent() {
