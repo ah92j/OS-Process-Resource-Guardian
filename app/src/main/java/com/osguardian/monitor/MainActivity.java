@@ -371,7 +371,6 @@ public class MainActivity extends Activity {
         x.setBackground(round(PANEL, 16));
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
         p.bottomMargin = dp(12);
-        content.addView(x, p);
         return x;
     }
 
