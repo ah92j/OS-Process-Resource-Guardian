@@ -509,7 +509,8 @@ public class MainActivity extends Activity {
             return;
         }
 
-        long chargeCounter = manager.getLongProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
+        int chargeCounterValue = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER);
+        long chargeCounter = chargeCounterValue == Integer.MIN_VALUE ? -1L : chargeCounterValue;
         int averageCurrent = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE);
 
         batteryChargeText.setText(chargeCounter > 0
@@ -526,7 +527,8 @@ public class MainActivity extends Activity {
         if (status == BatteryManager.BATTERY_STATUS_CHARGING) {
             long millisToFull;
             try {
-                millisToFull = manager.computeChargeTimeRemaining();
+                millisToFull = Build.VERSION.SDK_INT >= 28
+                    ? manager.computeChargeTimeRemaining() : -1L;
             } catch (Exception e) {
                 millisToFull = -1;
             }
