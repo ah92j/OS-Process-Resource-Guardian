@@ -51,7 +51,12 @@ public class MainActivity extends Activity {
     private EditText hostField, portField, tokenField;
     private TextView pcStatus, pcCpu, pcRam, pcDisk, pcNetwork, pcUptime, pcProcesses;
     private int tab = 0;
-    private long oldCpuTotal = -1, oldCpuIdle = -1, oldRx = -1, oldTx = -1;
+    private long oldCpuTotal = -1, oldCpuIdle = -1;
+    private long oldAppCpuMs = -1, oldAppWallMs = -1;
+    private long oldRx = -1, oldTx = -1, oldNetworkWallMs = -1;
+    private TextView cpuHint, ramHint, storageHint, batteryHint;
+    private TextView systemCpuText, cpuCoreText, networkRateText;
+    private boolean pcRequestInFlight = false;
     private String remoteHost = "", remoteToken = "";
     private int remotePort = 8765;
     private boolean remoteConnected = false;
@@ -72,8 +77,18 @@ public class MainActivity extends Activity {
         scroll.setFillViewport(true);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(18), dp(18), dp(18), dp(28));
         root.setBackgroundColor(BG);
+        root.setClipToPadding(false);
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            view.setPadding(
+                dp(18) + insets.getSystemWindowInsetLeft(),
+                dp(18) + insets.getSystemWindowInsetTop(),
+                dp(18) + insets.getSystemWindowInsetRight(),
+                dp(28) + insets.getSystemWindowInsetBottom()
+            );
+            return insets;
+        });
+        scroll.setClipToPadding(false);
         scroll.addView(root);
         setContentView(scroll);
 
@@ -105,6 +120,13 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        oldAppCpuMs = -1;
+        oldAppWallMs = -1;
+        oldCpuTotal = -1;
+        oldCpuIdle = -1;
+        oldRx = -1;
+        oldTx = -1;
+        oldNetworkWallMs = -1;
         handler.removeCallbacks(refresher);
         handler.post(refresher);
     }
@@ -136,22 +158,25 @@ public class MainActivity extends Activity {
 
         section("Resource usage", "Updated automatically");
         LinearLayout row1 = row();
-        cpuText = metric(row1, "CPU LOAD", "--", "System-wide sample");
-        ramText = metric(row1, "MEMORY", "--", "RAM in use");
+        cpuText = metric(row1, "APP CPU", "Sampling…", "OS Guardian process");
+        ramText = metric(row1, "MEMORY", "--", "Android-visible RAM");
         cpuBar = barFor(row1, 0);
         ramBar = barFor(row1, 1);
         content.addView(row1);
         LinearLayout row2 = row();
-        storageText = metric(row2, "STORAGE", "--", "Data partition");
-        batteryText = metric(row2, "BATTERY", "--", "Charge level");
+        storageText = metric(row2, "STORAGE", "--", "Primary shared storage");
+        batteryText = metric(row2, "BATTERY", "--", "Battery charge");
         storageBar = barFor(row2, 0);
         batteryBar = barFor(row2, 1);
         content.addView(row2);
 
         LinearLayout detail = card();
         detail.addView(label("DEVICE DETAILS", ACCENT));
+        systemCpuText = detailLine(detail, "System-wide CPU", "Checking access…");
+        cpuCoreText = detailLine(detail, "Logical CPU cores", "--");
         tempText = detailLine(detail, "Battery temperature", "--");
-        netText = detailLine(detail, "Network traffic", "--");
+        networkRateText = detailLine(detail, "Network speed", "Sampling…");
+        netText = detailLine(detail, "Traffic since boot", "--");
         uptimeText = detailLine(detail, "System uptime", "--");
         content.addView(detail);
 
@@ -208,8 +233,8 @@ public class MainActivity extends Activity {
         int port;
         try { port = Integer.parseInt(portField.getText().toString().trim()); }
         catch (Exception e) { toast("Enter a valid port number."); return; }
-        if (host.isEmpty() || token.length() < 16 || port < 1 || port > 65535) {
-            toast("Enter the computer IP, a valid port, and a token of at least 16 characters.");
+        if (!isPrivateIpv4(host) || token.length() < 16 || port < 1 || port > 65535) {
+            toast("Enter a private LAN IPv4 address, a valid port, and a token of at least 16 characters.");
             return;
         }
         remoteHost = host;
@@ -221,6 +246,8 @@ public class MainActivity extends Activity {
     }
 
     private void fetchComputer() {
+        if (pcRequestInFlight) return;
+        pcRequestInFlight = true;
         final String host = remoteHost;
         final int port = remotePort;
         final String token = remoteToken;
@@ -242,6 +269,7 @@ public class MainActivity extends Activity {
                 }
                 JSONObject data = new JSONObject(body.toString());
                 runOnUiThread(() -> {
+                    pcRequestInFlight = false;
                     if (tab == 1) {
                         remoteConnected = true;
                         updateComputer(data);
@@ -249,9 +277,12 @@ public class MainActivity extends Activity {
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
+                    pcRequestInFlight = false;
                     remoteConnected = false;
-                    if (pcStatus != null) pcStatus.setText("Disconnected: " + e.getMessage());
-                    clearComputerValues();
+                    if (tab == 1 && pcStatus != null) {
+                        pcStatus.setText("Disconnected: " + e.getMessage());
+                        clearComputerValues();
+                    }
                 });
             } finally {
                 if (c != null) c.disconnect();
@@ -264,16 +295,27 @@ public class MainActivity extends Activity {
         JSONObject mem = data.optJSONObject("memory");
         JSONObject disk = data.optJSONObject("disk");
         JSONObject net = data.optJSONObject("network");
-        if (cpu == null || mem == null || disk == null || net == null) {
+        long captured = data.optLong("captured_unix", 0);
+        long now = System.currentTimeMillis() / 1000L;
+        boolean fresh = captured > 0 && captured <= now + 10 && now - captured <= 20;
+        boolean valid = data.optBoolean("ok", false) && fresh
+            && cpu != null && cpu.has("percent") && cpu.has("logical_cores")
+            && mem != null && mem.has("total_bytes") && mem.has("used_bytes") && mem.has("available_bytes")
+            && disk != null && disk.has("total_bytes") && disk.has("used_bytes") && disk.has("free_bytes")
+            && net != null && net.has("rx_bytes") && net.has("tx_bytes");
+        if (!valid || cpu.optDouble("percent", -1) < 0 || cpu.optDouble("percent", 101) > 100
+                || mem.optLong("total_bytes", 0) <= 0 || disk.optLong("total_bytes", 0) <= 0
+                || net.optLong("rx_bytes", -1) < 0 || net.optLong("tx_bytes", -1) < 0) {
             remoteConnected = false;
-            pcStatus.setText("Invalid metrics response. Check companion version.");
+            pcStatus.setText("Invalid or outdated metrics response. No data is being displayed.");
             clearComputerValues();
             return;
         }
-        pcStatus.setText("Connected to " + data.optString("host", "Computer") + " • " + data.optString("platform", ""));
-        pcCpu.setText(String.format(Locale.US, "%.1f%%  (%d logical cores)", cpu.optDouble("percent", 0), cpu.optInt("logical_cores", 0)));
+        pcStatus.setText("Connected to " + data.optString("host", "Computer") + " • " + data.optString("platform", "")
+            + " • Agent " + data.optString("agent_version", "unknown"));
+        pcCpu.setText(String.format(Locale.US, "%.1f%%  (%d logical cores)", cpu.optDouble("percent"), cpu.optInt("logical_cores")));
         pcRam.setText(formatBytes(mem.optLong("used_bytes", 0)) + " / " + formatBytes(mem.optLong("total_bytes", 0)) + "  •  " + mem.optDouble("percent", 0) + "%");
-        pcDisk.setText(formatBytes(disk.optLong("used_bytes", 0)) + " / " + formatBytes(disk.optLong("total_bytes", 0)) + "  •  " + disk.optDouble("percent", 0) + "%");
+        pcDisk.setText(formatBytes(disk.optLong("used_bytes")) + " / " + formatBytes(disk.optLong("total_bytes")) + "  •  " + disk.optDouble("percent") + "%");
         pcNetwork.setText("↓ " + formatBytes(net.optLong("rx_bytes", 0)) + "  ↑ " + formatBytes(net.optLong("tx_bytes", 0)));
         pcUptime.setText(formatDuration(data.optLong("uptime_seconds", 0)));
         JSONArray processes = data.optJSONArray("processes");
@@ -283,8 +325,10 @@ public class MainActivity extends Activity {
                 JSONObject p = processes.optJSONObject(i);
                 if (p == null) continue;
                 out.append(p.optString("name", "Process"))
-                   .append("  • CPU ").append(p.optDouble("cpu_percent", 0)).append("%")
-                   .append("  • RAM ").append(p.optDouble("memory_percent", 0)).append("%\n");
+                   .append("  • CPU ");
+                if (p.isNull("cpu_percent") || !p.has("cpu_percent")) out.append("sampling");
+                else out.append(String.format(Locale.US, "%.1f%%", p.optDouble("cpu_percent")));
+                out.append("  • RAM ").append(String.format(Locale.US, "%.2f%%", p.optDouble("memory_percent", 0))).append("\n");
             }
         }
         pcProcesses.setText(out.toString());
@@ -300,68 +344,185 @@ public class MainActivity extends Activity {
     }
 
     private void refreshPhone() {
+        if (tab != 0 || cpuText == null) return;
+
+        // This app's process CPU is available through Android's public Process API.
+        double appCpu = sampleAppCpuPercent();
+        cpuText.setText(Double.isNaN(appCpu) ? "Sampling…" :
+            appCpu < 0 ? "Unavailable" : String.format(Locale.US, "%.2f%%", appCpu));
+        cpuBar.setProgress(appCpu >= 0 ? (int) Math.round(appCpu) : 0);
+        if (cpuHint != null) cpuHint.setText(Math.max(1, Runtime.getRuntime().availableProcessors())
+            + " cores • OS Guardian only");
+
+        // A system-wide percentage is shown only if the device exposes /proc/stat.
+        double systemCpu = sampleSystemCpuPercent();
+        systemCpuText.setText(Double.isNaN(systemCpu) ? "Sampling…" :
+            systemCpu < 0 ? "Restricted by Android" : String.format(Locale.US, "%.1f%%", systemCpu));
+        cpuCoreText.setText(String.valueOf(Math.max(1, Runtime.getRuntime().availableProcessors())));
+
+        ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+        if (am != null) {
+            try {
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                long total = Math.max(0, mi.totalMem);
+                long available = Math.max(0, Math.min(total, mi.availMem));
+                long used = Math.max(0, total - available);
+                double percent = total > 0 ? used * 100.0 / total : 0;
+                ramText.setText(total > 0 ? formatBytes(used) + " / " + formatBytes(total) : "Unavailable");
+                ramBar.setProgress((int) Math.round(percent));
+                if (ramHint != null) ramHint.setText(formatBytes(available) + " available • OS-visible RAM");
+            } catch (Exception e) {
+                ramText.setText("Unavailable");
+                ramBar.setProgress(0);
+                if (ramHint != null) ramHint.setText("Android did not provide memory data");
+            }
+        }
+
         try {
-            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-            am.getMemoryInfo(mi);
-            long usedRam = Math.max(0, mi.totalMem - mi.availMem);
-            double ramPercent = mi.totalMem > 0 ? usedRam * 100.0 / mi.totalMem : 0;
+            // Prefer the user's primary shared storage rather than the private /data label.
+            String path = Environment.getExternalStorageDirectory().getAbsolutePath();
+            StatFs fs = new StatFs(path);
+            long total = fs.getTotalBytes();
+            long available = fs.getAvailableBytes();
+            if (total <= 0) throw new IllegalStateException("No storage capacity reported");
+            available = Math.max(0, Math.min(total, available));
+            long used = total - available;
+            storageText.setText(formatBytes(available) + " free");
+            storageBar.setProgress((int) Math.round(used * 100.0 / total));
+            if (storageHint != null) storageHint.setText("of " + formatBytes(total) + " • shared storage");
+        } catch (Exception e) {
+            storageText.setText("Unavailable");
+            storageBar.setProgress(0);
+            if (storageHint != null) storageHint.setText("Storage information is unavailable");
+        }
 
-            StatFs fs = new StatFs(Environment.getDataDirectory().getAbsolutePath());
-            long totalStorage = fs.getTotalBytes();
-            long freeStorage = fs.getAvailableBytes();
-            long usedStorage = Math.max(0, totalStorage - freeStorage);
-            double storagePercent = totalStorage > 0 ? usedStorage * 100.0 / totalStorage : 0;
-
+        try {
             Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
             int level = battery == null ? -1 : battery.getIntExtra("level", -1);
             int scale = battery == null ? -1 : battery.getIntExtra("scale", -1);
             int temp = battery == null ? -1 : battery.getIntExtra("temperature", -1);
+            int status = battery == null ? -1 : battery.getIntExtra("status", -1);
             int charge = (level >= 0 && scale > 0) ? Math.round(level * 100f / scale) : -1;
-
-            long rx = TrafficStats.getTotalRxBytes();
-            long tx = TrafficStats.getTotalTxBytes();
-            double cpu = readCpu();
-            Debug.MemoryInfo[] own = am.getProcessMemoryInfo(new int[]{android.os.Process.myPid()});
-            int pssKb = own != null && own.length > 0 ? own[0].getTotalPss() : -1;
-
-            cpuText.setText(cpu >= 0 ? String.format(Locale.US, "%.1f%%", cpu) : "Unavailable");
-            cpuBar.setProgress(cpu >= 0 ? (int) cpu : 0);
-            ramText.setText(formatBytes(usedRam) + " / " + formatBytes(mi.totalMem));
-            ramBar.setProgress((int) ramPercent);
-            storageText.setText(formatBytes(usedStorage) + " / " + formatBytes(totalStorage));
-            storageBar.setProgress((int) storagePercent);
             batteryText.setText(charge >= 0 ? charge + "%" : "Unavailable");
             batteryBar.setProgress(Math.max(0, charge));
+            String batteryState = "Charge level";
+            if (status == android.os.BatteryManager.BATTERY_STATUS_CHARGING) batteryState = "Charging";
+            else if (status == android.os.BatteryManager.BATTERY_STATUS_FULL) batteryState = "Fully charged";
+            else if (status == android.os.BatteryManager.BATTERY_STATUS_DISCHARGING) batteryState = "Discharging";
+            if (batteryHint != null) batteryHint.setText(batteryState);
             tempText.setText(temp >= 0 ? String.format(Locale.US, "%.1f °C", temp / 10.0) : "Not reported");
-            netText.setText("↓ " + formatBytes(rx) + "  ↑ " + formatBytes(tx));
-            uptimeText.setText(formatDuration(SystemClock.elapsedRealtime() / 1000));
-            ownProcessText.setText(pssKb >= 0 ? formatBytes(pssKb * 1024L) + " PSS" : "Unavailable");
-            phoneStatus.setText("Android " + Build.VERSION.RELEASE + " • " + Build.MANUFACTURER + " " + Build.MODEL + " • live");
         } catch (Exception e) {
-            if (phoneStatus != null) phoneStatus.setText("Some metrics are restricted on this device: " + e.getClass().getSimpleName());
+            batteryText.setText("Unavailable");
+            batteryBar.setProgress(0);
+            tempText.setText("Not reported");
+            if (batteryHint != null) batteryHint.setText("Battery information unavailable");
+        }
+
+        long rx = TrafficStats.getTotalRxBytes();
+        long tx = TrafficStats.getTotalTxBytes();
+        long sampleTime = SystemClock.elapsedRealtime();
+        if (rx < 0 || tx < 0) {
+            netText.setText("Unavailable");
+            networkRateText.setText("Unavailable");
+            oldRx = -1; oldTx = -1; oldNetworkWallMs = -1;
+        } else {
+            netText.setText("↓ " + formatBytes(rx) + "  ↑ " + formatBytes(tx));
+            if (oldRx >= 0 && oldTx >= 0 && oldNetworkWallMs >= 0
+                    && sampleTime > oldNetworkWallMs && rx >= oldRx && tx >= oldTx) {
+                long elapsed = sampleTime - oldNetworkWallMs;
+                double rxRate = (rx - oldRx) * 1000.0 / elapsed;
+                double txRate = (tx - oldTx) * 1000.0 / elapsed;
+                networkRateText.setText("↓ " + formatRate(rxRate) + "  ↑ " + formatRate(txRate));
+            } else {
+                networkRateText.setText("Sampling…");
+            }
+            oldRx = rx; oldTx = tx; oldNetworkWallMs = sampleTime;
+        }
+
+        uptimeText.setText(formatDuration(SystemClock.elapsedRealtime() / 1000));
+        if (am != null) {
+            try {
+                Debug.MemoryInfo[] own = am.getProcessMemoryInfo(new int[]{android.os.Process.myPid()});
+                int pssKb = own != null && own.length > 0 ? own[0].getTotalPss() : -1;
+                ownProcessText.setText(pssKb >= 0
+                    ? formatBytes(pssKb * 1024L) + " PSS • PID " + android.os.Process.myPid()
+                    : "Unavailable");
+            } catch (Exception e) {
+                ownProcessText.setText("Unavailable");
+            }
+        }
+        phoneStatus.setText("Android " + Build.VERSION.RELEASE + " • " + Build.MANUFACTURER
+            + " " + Build.MODEL + " • refresh every 2.5 s");
+    }
+
+    private double sampleAppCpuPercent() {
+        try {
+            long cpuNow = android.os.Process.getElapsedCpuTime();
+            long wallNow = SystemClock.elapsedRealtime();
+            if (oldAppCpuMs < 0 || oldAppWallMs < 0) {
+                oldAppCpuMs = cpuNow;
+                oldAppWallMs = wallNow;
+                return Double.NaN;
+            }
+            long cpuDelta = cpuNow - oldAppCpuMs;
+            long wallDelta = wallNow - oldAppWallMs;
+            oldAppCpuMs = cpuNow;
+            oldAppWallMs = wallNow;
+            if (wallDelta <= 0 || cpuDelta < 0) return -1;
+            double totalCapacity = wallDelta * (double) Math.max(1, Runtime.getRuntime().availableProcessors());
+            return Math.max(0, Math.min(100, cpuDelta * 100.0 / totalCapacity));
+        } catch (Exception e) {
+            return -1;
         }
     }
 
-    private double readCpu() {
-        try {
-            String line;
-            try (BufferedReader in = new BufferedReader(new InputStreamReader(new java.io.FileInputStream("/proc/stat"), StandardCharsets.US_ASCII))) {
-                line = in.readLine();
-            }
+    private double sampleSystemCpuPercent() {
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(
+                new java.io.FileInputStream("/proc/stat"), StandardCharsets.US_ASCII))) {
+            String line = in.readLine();
             if (line == null || !line.startsWith("cpu ")) return -1;
             String[] values = line.trim().split("\\s+");
+            if (values.length < 5) return -1;
             long total = 0, idle = 0;
             for (int i = 1; i < values.length && i <= 8; i++) {
                 long value = Long.parseLong(values[i]);
                 total += value;
                 if (i == 4 || i == 5) idle += value;
             }
-            if (oldCpuTotal < 0) { oldCpuTotal = total; oldCpuIdle = idle; return -1; }
-            long td = total - oldCpuTotal, id = idle - oldCpuIdle;
-            oldCpuTotal = total; oldCpuIdle = idle;
-            return td > 0 ? Math.max(0, Math.min(100, (td - id) * 100.0 / td)) : -1;
-        } catch (Exception e) { return -1; }
+            if (oldCpuTotal < 0 || total < oldCpuTotal || idle < oldCpuIdle) {
+                oldCpuTotal = total;
+                oldCpuIdle = idle;
+                return Double.NaN;
+            }
+            long totalDelta = total - oldCpuTotal;
+            long idleDelta = idle - oldCpuIdle;
+            oldCpuTotal = total;
+            oldCpuIdle = idle;
+            if (totalDelta <= 0) return Double.NaN;
+            return Math.max(0, Math.min(100, (totalDelta - idleDelta) * 100.0 / totalDelta));
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    private boolean isPrivateIpv4(String host) {
+        String[] parts = host.split("\\.", -1);
+        if (parts.length != 4) return false;
+        int[] octets = new int[4];
+        try {
+            for (int i = 0; i < 4; i++) {
+                if (parts[i].isEmpty() || parts[i].length() > 3) return false;
+                octets[i] = Integer.parseInt(parts[i]);
+                if (octets[i] < 0 || octets[i] > 255) return false;
+            }
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        return octets[0] == 10
+            || (octets[0] == 192 && octets[1] == 168)
+            || (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31)
+            || (octets[0] == 169 && octets[1] == 254);
     }
 
     private LinearLayout card() {
@@ -371,6 +532,7 @@ public class MainActivity extends Activity {
         x.setBackground(round(PANEL, 16));
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
         p.bottomMargin = dp(12);
+        x.setLayoutParams(p);
         return x;
     }
 
@@ -388,6 +550,7 @@ public class MainActivity extends Activity {
         x.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
         p.bottomMargin = dp(10);
+        x.setLayoutParams(p);
         return x;
     }
 
@@ -396,13 +559,18 @@ public class MainActivity extends Activity {
         tile.setOrientation(LinearLayout.VERTICAL);
         tile.setPadding(dp(12), dp(12), dp(12), dp(12));
         tile.setBackground(round(PANEL, 14));
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(105), 1);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(118), 1);
         if (parent.getChildCount() > 0) p.leftMargin = dp(10);
         parent.addView(tile, p);
         tile.addView(label(title, ACCENT));
         TextView value = text(initial, 18, FG, true);
         tile.addView(value);
-        tile.addView(text(hint, 9, MUTED, false));
+        TextView hintView = text(hint, 9, MUTED, false);
+        tile.addView(hintView);
+        if ("APP CPU".equals(title)) cpuHint = hintView;
+        if ("MEMORY".equals(title)) ramHint = hintView;
+        if ("STORAGE".equals(title)) storageHint = hintView;
+        if ("BATTERY".equals(title)) batteryHint = hintView;
         ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(100);
         bar.setProgressTintList(android.content.res.ColorStateList.valueOf(ACCENT));
@@ -476,8 +644,18 @@ public class MainActivity extends Activity {
     private String formatBytes(long value) {
         if (value < 0) return "Unavailable";
         if (value < 1024) return value + " B";
-        String[] units = {"KB", "MB", "GB", "TB"};
+        String[] units = {"KiB", "MiB", "GiB", "TiB"};
         double amount = value;
+        int i = -1;
+        do { amount /= 1024.0; i++; } while (amount >= 1024 && i < units.length - 1);
+        return String.format(Locale.US, "%.1f %s", amount, units[i]);
+    }
+
+    private String formatRate(double bytesPerSecond) {
+        if (!Double.isFinite(bytesPerSecond) || bytesPerSecond < 0) return "Unavailable";
+        if (bytesPerSecond < 1024) return String.format(Locale.US, "%.0f B/s", bytesPerSecond);
+        String[] units = {"KiB/s", "MiB/s", "GiB/s"};
+        double amount = bytesPerSecond;
         int i = -1;
         do { amount /= 1024.0; i++; } while (amount >= 1024 && i < units.length - 1);
         return String.format(Locale.US, "%.1f %s", amount, units[i]);
