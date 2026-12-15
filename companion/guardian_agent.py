@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read-only desktop telemetry agent for OS Guardian."""
 from __future__ import annotations
-import argparse, hmac, json, os, platform, time
+import argparse, hmac, json, os, platform, time, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 try:
@@ -9,33 +9,101 @@ try:
 except ImportError as exc:
     raise SystemExit("Missing dependency. Install it with: python -m pip install psutil") from exc
 AGENT_VERSION = "1.0.0"
+
+_PROCESS_METRICS_LOCK = threading.Lock()
+_PROCESS_CPU_CACHE: dict[int, tuple[float, psutil.Process]] = {}
 def _disk_root() -> str:
     if os.name == "nt":
         return os.environ.get("SystemDrive", "C:") + "\\"
     return os.path.abspath(os.sep)
 def collect_metrics() -> dict[str, Any]:
-    cpu_percent = psutil.cpu_percent(interval=0.25)
-    memory, disk, network, boot = psutil.virtual_memory(), psutil.disk_usage(_disk_root()), psutil.net_io_counters(), psutil.boot_time()
-    processes: list[dict[str, Any]] = []
-    for proc in psutil.process_iter(attrs=["pid", "name", "memory_percent", "status"]):
-        try:
-            info = proc.info
-            processes.append({"pid": int(info.get("pid") or 0), "name": str(info.get("name") or "Unknown")[:80],
-                "cpu_percent": round(float(proc.cpu_percent(None) or 0.0), 1),
-                "memory_percent": round(float(info.get("memory_percent") or 0.0), 2),
-                "status": str(info.get("status") or "unknown")[:24]})
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
-            continue
-    processes.sort(key=lambda item: (item["cpu_percent"], item["memory_percent"]), reverse=True)
-    return {"ok": True, "agent_version": AGENT_VERSION, "host": platform.node() or "Computer",
-        "platform": platform.platform(), "captured_unix": time.time(),
-        "cpu": {"percent": round(float(cpu_percent), 1), "logical_cores": psutil.cpu_count(logical=True)},
-        "memory": {"total_bytes": int(memory.total), "available_bytes": int(memory.available),
-            "used_bytes": int(memory.used), "percent": round(float(memory.percent), 1)},
-        "disk": {"mount": _disk_root(), "total_bytes": int(disk.total), "used_bytes": int(disk.used),
-            "free_bytes": int(disk.free), "percent": round(float(disk.percent), 1)},
-        "network": {"rx_bytes": int(network.bytes_recv), "tx_bytes": int(network.bytes_sent)},
-        "uptime_seconds": max(0, int(time.time() - boot)), "processes": processes[:12]}
+    """Return one coherent metrics snapshot; process CPU needs two observations."""
+    with _PROCESS_METRICS_LOCK:
+        cpu_percent = psutil.cpu_percent(interval=0.25)
+        memory = psutil.virtual_memory()
+        disk = psutil.disk_usage(_disk_root())
+        network = psutil.net_io_counters()
+        boot = psutil.boot_time()
+
+        processes: list[dict[str, Any]] = []
+        live_pids: set[int] = set()
+        for proc in psutil.process_iter(
+            attrs=["pid", "name", "memory_percent", "status", "create_time"]
+        ):
+            try:
+                info = proc.info
+                pid = int(info.get("pid") or 0)
+                created = float(info.get("create_time") or proc.create_time())
+                cached = _PROCESS_CPU_CACHE.get(pid)
+                cpu_value: float | None
+                if cached is not None and cached[0] == created:
+                    try:
+                        cpu_value = float(cached[1].cpu_percent(interval=None))
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+                        proc.cpu_percent(interval=None)
+                        _PROCESS_CPU_CACHE[pid] = (created, proc)
+                        cpu_value = None
+                else:
+                    # The first observation only primes psutil's per-process counter.
+                    proc.cpu_percent(interval=None)
+                    _PROCESS_CPU_CACHE[pid] = (created, proc)
+                    cpu_value = None
+
+                live_pids.add(pid)
+                processes.append({
+                    "pid": pid,
+                    "name": str(info.get("name") or "Unknown")[:80],
+                    "cpu_percent": round(cpu_value, 1) if cpu_value is not None else None,
+                    "memory_percent": round(float(info.get("memory_percent") or 0.0), 2),
+                    "status": str(info.get("status") or "unknown")[:24],
+                })
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError, ValueError):
+                continue
+
+        # Drop exited PIDs so a later PID reuse starts with a fresh CPU sample.
+        for pid in list(_PROCESS_CPU_CACHE):
+            if pid not in live_pids:
+                _PROCESS_CPU_CACHE.pop(pid, None)
+
+        processes.sort(
+            key=lambda item: (
+                item["cpu_percent"] if item["cpu_percent"] is not None else -1.0,
+                item["memory_percent"],
+            ),
+            reverse=True,
+        )
+        return {
+            "ok": True,
+            "agent_version": AGENT_VERSION,
+            "host": platform.node() or "Computer",
+            "platform": platform.platform(),
+            "captured_unix": time.time(),
+            "cpu": {
+                "percent": round(float(cpu_percent), 1),
+                "logical_cores": psutil.cpu_count(logical=True) or 1,
+            },
+            "memory": {
+                "total_bytes": int(memory.total),
+                "available_bytes": int(memory.available),
+                "used_bytes": int(memory.used),
+                "percent": round(float(memory.percent), 1),
+            },
+            "disk": {
+                "mount": _disk_root(),
+                "total_bytes": int(disk.total),
+                "used_bytes": int(disk.used),
+                "free_bytes": int(disk.free),
+                "percent": round(float(disk.percent), 1),
+            },
+            "network": {
+                "rx_bytes": int(network.bytes_recv),
+                "tx_bytes": int(network.bytes_sent),
+            },
+            "uptime_seconds": max(0, int(time.time() - boot)),
+            "processes": processes[:12],
+        }
+
+
 def make_handler(token: str):
     class Handler(BaseHTTPRequestHandler):
         server_version = "OSGuardianAgent/" + AGENT_VERSION
