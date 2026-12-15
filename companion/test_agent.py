@@ -6,7 +6,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from unittest.mock import patch
 from typing import Optional
-from guardian_agent import make_handler
+from guardian_agent import collect_metrics, make_handler
 class AgentHttpTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -30,6 +30,18 @@ class AgentHttpTests(unittest.TestCase):
     def test_metrics_rejects_invalid_token(self):
         status, body = self.request("/metrics", "incorrect-token")
         self.assertEqual(status, 401); self.assertEqual(body["error"], "unauthorized")
+
+    def test_live_snapshot_has_fresh_timestamp_and_real_cpu_fields(self):
+        first = collect_metrics()
+        self.assertTrue(first["ok"])
+        self.assertGreater(first["captured_unix"], 0)
+        self.assertGreaterEqual(first["cpu"]["percent"], 0.0)
+        self.assertLessEqual(first["cpu"]["percent"], 100.0)
+        self.assertGreaterEqual(first["cpu"]["logical_cores"], 1)
+        self.assertIn("total_bytes", first["memory"])
+        self.assertIn("rx_bytes", first["network"])
+        self.assertIsInstance(first["processes"], list)
+
     def test_metrics_returns_schema_after_authentication(self):
         fixture = {"ok": True, "cpu": {"percent": 12.5, "logical_cores": 4},
             "memory": {"total_bytes": 100, "available_bytes": 60, "used_bytes": 40, "percent": 40.0},
