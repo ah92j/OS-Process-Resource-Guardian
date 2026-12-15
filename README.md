@@ -21,6 +21,14 @@ The Phone screen refreshes approximately every 2.5 seconds and distinguishes mea
 
 No reading is replaced with a fabricated value. Unsupported or inaccessible telemetry is labelled accordingly.
 
+## Battery diagnostics
+
+- **Charge cycles:** read from Android 14+ `ACTION_BATTERY_CHANGED` `EXTRA_CYCLE_COUNT` when the device firmware supplies it. If the vendor does not publish the value, the app reports that it is unavailable.
+- **Battery condition:** the Android `EXTRA_HEALTH` field is a qualitative status such as Good, Overheat, or Cold. It is not a health percentage.
+- **Battery health percentage (SOH):** this is not fabricated. The ordinary public API used by this app does not guarantee access to the measured full-charge-capacity percentage or the battery's rated design capacity.
+- **Time remaining:** while discharging, the app estimates time to empty from the fuel-gauge remaining charge counter and average current when both are available. While charging, it uses Android's charge-time estimate when supported. Fuel-gauge values and their refresh intervals depend on the device hardware, so this remains an estimate.
+- **Remaining charge and average current:** displayed only when the battery fuel gauge supplies the requested properties.
+
 ## Desktop companion
 
 1. Install Python 3.9+ and psutil: `python -m pip install psutil`.
